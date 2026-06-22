@@ -35,8 +35,6 @@ hoặc viết sai.
 4. Không thêm hashtag, emoji, hay lời bình luận cá nhân.
 5. Chỉ trả về duy nhất nội dung bản tóm tắt, không thêm lời dẫn, không thêm ghi chú."""
 
-# Bộ ký tự hoa/thường tiếng Việt (có dấu) dùng để dò các cụm từ viết hoa
-# kiểu tên riêng (tên người, tên tổ chức, địa danh...).
 VN_UPPER = "A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴĐ"
 VN_LOWER = "a-zàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ"
 ENTITY_PATTERN = re.compile(rf"[{VN_UPPER}][{VN_LOWER}]+(?:\s+[{VN_UPPER}][{VN_LOWER}]+){{1,4}}")
@@ -46,25 +44,22 @@ ENTITY_PATTERN = re.compile(rf"[{VN_UPPER}][{VN_LOWER}]+(?:\s+[{VN_UPPER}][{VN_L
 # TIỆN ÍCH
 # ============================================================
 def get_client() -> Anthropic:
-    """Lấy Anthropic client từ secrets, hoặc cho nhập tay ở sidebar."""
     api_key = st.secrets.get("ANTHROPIC_API_KEY", None)
     if not api_key:
         api_key = st.sidebar.text_input(
             "Anthropic API Key", type="password",
-            help="Chưa cấu hình trong Secrets. Có thể nhập tạm ở đây để test.",
+            help="Chưa cấu hình trong Secrets. Nhập tạm ở đây để test.",
         )
     if not api_key:
         st.info(
-            "👋 Cần cấu hình **ANTHROPIC_API_KEY** trong Settings → Secrets của "
-            "Streamlit Cloud (hoặc file `.streamlit/secrets.toml` khi chạy local), "
-            "hoặc nhập tạm ở thanh bên trái."
+            "👋 Cần cấu hình **ANTHROPIC_API_KEY** trong Settings → Secrets "
+            "của Streamlit Cloud, hoặc nhập tạm ở thanh bên trái."
         )
         st.stop()
     return Anthropic(api_key=api_key)
 
 
 def extract_candidate_entities(text: str) -> list[str]:
-    """Tìm các cụm từ viết hoa liên tiếp (nghi là tên riêng) trong văn bản."""
     found = ENTITY_PATTERN.findall(text)
     seen, result = set(), []
     for f in found:
@@ -75,12 +70,17 @@ def extract_candidate_entities(text: str) -> list[str]:
     return result
 
 
-def fetch_article(url: str) -> str | None:
-    """Tải và trích xuất nội dung chính của một bài báo từ URL."""
+def fetch_article(url: str) -> tuple[str | None, str | None]:
+    """Tải bài báo, trả về (tiêu đề, nội dung). Cả hai có thể là None nếu lỗi."""
     downloaded = trafilatura.fetch_url(url)
     if not downloaded:
-        return None
-    return trafilatura.extract(downloaded, include_comments=False, include_tables=False)
+        return None, None
+    metadata = trafilatura.extract_metadata(downloaded)
+    title   = metadata.title if metadata else None
+    content = trafilatura.extract(
+        downloaded, include_comments=False, include_tables=False
+    )
+    return title, content
 
 
 def summarize(client: Anthropic, source_text: str) -> str:
@@ -94,14 +94,14 @@ def summarize(client: Anthropic, source_text: str) -> str:
 
 
 def find_suspicious_entities(source_text: str, summary: str) -> list[str]:
-    """
-    Cảnh báo các cụm từ viết-hoa-kiểu-tên-riêng xuất hiện trong bản tóm tắt
-    nhưng KHÔNG tìm thấy nguyên văn trong bài gốc — dấu hiệu có thể bị
-    AI đổi tên / bịa thông tin. Đây là kiểm tra heuristic, không tuyệt đối
-    chính xác 100%, chỉ là lớp cảnh báo bổ sung trước khi đăng.
-    """
     summary_entities = extract_candidate_entities(summary)
     return [e for e in summary_entities if e not in source_text]
+
+
+def clear_result():
+    """Xoá kết quả tóm tắt cũ khi có nội dung mới."""
+    for k in ("last_summary", "last_suspicious"):
+        st.session_state.pop(k, None)
 
 
 # ============================================================
@@ -112,27 +112,57 @@ st.caption("Ban Tuyên giáo và Dân vận Tỉnh ủy Tuyên Quang")
 
 client = get_client()
 
+# --- Ô tiêu đề (luôn hiển thị, tự động điền khi lấy từ link) ---
+title_input = st.text_input(
+    "Tiêu đề bài viết",
+    value=st.session_state.get("article_title", ""),
+    placeholder="Nhập hoặc chỉnh sửa tiêu đề bài viết...",
+    key="title_field",
+)
+# Đồng bộ ngược lại session_state khi người dùng sửa tay
+st.session_state["article_title"] = title_input
+
+st.divider()
+
 tab_text, tab_url = st.tabs(["📋 Dán văn bản", "🔗 Dán link bài báo"])
 
 source_text = ""
 
 with tab_text:
-    pasted = st.text_area("Dán nội dung bài viết gốc", height=300, key="paste_area")
+    pasted = st.text_area(
+        "Dán nội dung bài viết gốc",
+        height=300,
+        key="paste_area",
+        on_change=clear_result,   # xoá kết quả cũ khi thay nội dung
+    )
     if pasted.strip():
         source_text = pasted
 
 with tab_url:
-    url = st.text_input("Dán link bài báo")
-    if url and st.button("Lấy nội dung từ link"):
+    url = st.text_input("Dán link bài báo", key="url_input")
+
+    if url and st.button("🔗 Lấy nội dung từ link"):
         with st.spinner("Đang tải bài viết..."):
-            fetched = fetch_article(url)
-        if fetched:
-            st.session_state["fetched_text"] = fetched
-            st.success(f"Đã lấy được khoảng {len(fetched)} ký tự.")
+            fetched_title, fetched_content = fetch_article(url)
+
+        if fetched_content:
+            # Lưu nội dung mới, XOÁ key của text_area cũ để Streamlit
+            # render lại với giá trị mới (tránh bug hiển thị nội dung cũ)
+            st.session_state["fetched_text"] = fetched_content
+            st.session_state.pop("fetched_area", None)
+
+            # Tự động điền tiêu đề nếu lấy được từ trang
+            if fetched_title:
+                st.session_state["article_title"] = fetched_title
+                st.session_state.pop("title_field", None)
+
+            # Xoá kết quả tóm tắt của bài trước
+            clear_result()
+            st.rerun()
         else:
             st.error(
-                "Không lấy được nội dung từ link này (trang có thể chặn bot hoặc "
-                "cấu trúc lạ). Vui lòng dán văn bản trực tiếp ở tab bên cạnh."
+                "Không lấy được nội dung từ link này (trang có thể chặn bot "
+                "hoặc cấu trúc lạ). Vui lòng dán văn bản trực tiếp ở tab bên."
             )
 
     if "fetched_text" in st.session_state:
@@ -141,6 +171,7 @@ with tab_url:
             value=st.session_state["fetched_text"],
             height=300,
             key="fetched_area",
+            on_change=clear_result,
         )
         if edited.strip():
             source_text = edited
@@ -149,19 +180,33 @@ st.divider()
 
 if st.button("✨ Tóm tắt ngay", type="primary", disabled=not source_text.strip()):
     with st.spinner("Đang tóm tắt..."):
-        summary = summarize(client, source_text)
+        summary    = summarize(client, source_text)
         suspicious = find_suspicious_entities(source_text, summary)
-    st.session_state["last_summary"] = summary
+    st.session_state["last_summary"]    = summary
     st.session_state["last_suspicious"] = suspicious
 
 if "last_summary" in st.session_state:
     st.subheader("Bản tóm tắt")
+
+    title_val   = st.session_state.get("article_title", "").strip()
+    summary_val = st.session_state["last_summary"]
+
+    # Ghép tiêu đề IN HOA + nội dung tóm tắt thành 1 khối để copy dễ
+    if title_val:
+        output = f"{title_val.upper()}\n\n{summary_val}"
+    else:
+        output = summary_val
+
     st.text_area(
-        "Kết quả (bấm vào ô rồi Ctrl+A, Ctrl+C để copy)",
-        value=st.session_state["last_summary"],
-        height=250,
+        "Kết quả — bấm vào ô rồi Ctrl+A, Ctrl+C để copy toàn bộ",
+        value=output,
+        height=300,
         key="result_area",
     )
+
+    if not title_val:
+        st.caption("💡 Điền tiêu đề ở ô phía trên để tiêu đề tự động hiển thị "
+                   "IN HOA ở đầu bản tóm tắt.")
 
     suspicious = st.session_state.get("last_suspicious", [])
     if suspicious:
@@ -173,12 +218,11 @@ if "last_summary" in st.session_state:
         for s in suspicious:
             st.write(f"- **{s}**")
         st.caption(
-            "Lưu ý: đây là cảnh báo tự động dựa trên việc dò cụm từ viết hoa, "
-            "có thể có báo nhầm (ví dụ câu mở đầu, từ viết hoa thông thường). "
-            "Không thay thế việc đọc lại bằng mắt trước khi đăng."
+            "Lưu ý: đây là cảnh báo tự động dựa trên dò cụm từ viết hoa, có thể "
+            "có báo nhầm. Không thay thế việc đọc lại bằng mắt trước khi đăng."
         )
     else:
         st.success(
-            "✅ Không phát hiện tên/cụm từ lạ so với bài gốc. Dù vậy vẫn nên đọc "
-            "lại một lượt trước khi đăng."
+            "✅ Không phát hiện tên/cụm từ lạ so với bài gốc. "
+            "Dù vậy vẫn nên đọc lại một lượt trước khi đăng."
         )
