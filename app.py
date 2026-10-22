@@ -1,6 +1,10 @@
 """
 Ứng dụng Tóm tắt tin bài cho Zalo OA & Fanpage
 Ban Tuyên giáo và Dân vận Tỉnh ủy Tuyên Quang
+
+Phiên bản 2: làm nhiều bài liên tiếp không cần tải lại trang
+- Nút "🆕 Bài mới" xóa sạch tiêu đề, link, nội dung, kết quả cũ
+- Dán link mới rồi Enter là tự lấy nội dung, tự thay tiêu đề, tự xóa kết quả cũ
 """
 
 import re
@@ -39,6 +43,40 @@ hoặc viết sai.
 VN_UPPER = "A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴĐ"
 VN_LOWER = "a-zàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ"
 ENTITY_PATTERN = re.compile(rf"[{VN_UPPER}][{VN_LOWER}]+(?:\s+[{VN_UPPER}][{VN_LOWER}]+){{1,4}}")
+
+
+# ============================================================
+# QUẢN LÝ TRẠNG THÁI
+# ------------------------------------------------------------
+# Mỗi bài viết có một mã "rid". Các ô nhập (tiêu đề, link, nội dung)
+# đều gắn key theo rid. Bấm "Bài mới" thì rid tăng lên 1, Streamlit
+# coi đó là các ô hoàn toàn mới -> tự trống, không cần tải lại trang.
+# ============================================================
+st.session_state.setdefault("rid", 0)
+st.session_state.setdefault("source_mode", "paste")   # "paste" hoặc "url"
+
+
+def k(name: str) -> str:
+    """Tạo key widget gắn với bài viết hiện tại."""
+    return f"{name}_{st.session_state['rid']}"
+
+
+def clear_result():
+    for key in ("last_summary", "last_suspicious"):
+        st.session_state.pop(key, None)
+
+
+def new_article():
+    """Xóa sạch để làm bài mới."""
+    st.session_state["rid"] += 1
+    st.session_state["source_mode"] = "paste"
+    st.session_state.pop("fetch_error", None)
+    clear_result()
+
+
+def on_paste_change():
+    st.session_state["source_mode"] = "paste"
+    clear_result()
 
 
 # ============================================================
@@ -83,6 +121,43 @@ def fetch_article(url: str) -> tuple[str | None, str | None]:
     return title, content
 
 
+def do_fetch():
+    """Lấy nội dung từ link đang nhập; tự thay tiêu đề và xóa kết quả cũ."""
+    url = st.session_state.get(k("url"), "").strip()
+    st.session_state.pop("fetch_error", None)
+    if not url:
+        return
+
+    with st.spinner("Đang tải bài viết..."):
+        try:
+            title, content = fetch_article(url)
+        except Exception:
+            title, content = None, None
+
+    clear_result()
+    if content:
+        st.session_state[k("fetched")]      = content
+        st.session_state[k("fetched_from")] = url
+        st.session_state["source_mode"]     = "url"
+        if title:
+            st.session_state[k("title")] = title
+    else:
+        # Link mới lỗi thì bỏ luôn nội dung của link cũ để tránh tóm tắt nhầm
+        st.session_state.pop(k("fetched"), None)
+        st.session_state.pop(k("fetched_from"), None)
+        st.session_state["fetch_error"] = (
+            "Không lấy được nội dung từ link này (trang có thể chặn bot "
+            "hoặc cấu trúc lạ). Vui lòng dán văn bản trực tiếp ở tab bên."
+        )
+
+
+def on_url_change():
+    """Dán link mới rồi Enter (hoặc bấm ra ngoài) là tự lấy nội dung."""
+    url = st.session_state.get(k("url"), "").strip()
+    if url and url != st.session_state.get(k("fetched_from")):
+        do_fetch()
+
+
 def summarize(client: Anthropic, source_text: str) -> str:
     resp = client.messages.create(
         model=MODEL,
@@ -96,19 +171,14 @@ def summarize(client: Anthropic, source_text: str) -> str:
 def find_suspicious_entities(source_text: str, summary: str) -> list[str]:
     """Tìm các cụm từ trong tóm tắt KHÔNG xuất hiện nguyên văn trong bài gốc."""
     summary_entities = extract_candidate_entities(summary)
-    # Sắp xếp từ dài → ngắn để tránh replace nhầm cụm ngắn trước
     suspicious = [e for e in summary_entities if e not in source_text]
+    # Sắp xếp từ dài → ngắn để tránh replace nhầm cụm ngắn trước
     return sorted(suspicious, key=len, reverse=True)
 
 
 def highlight_suspicious(text: str, suspicious: list[str]) -> str:
-    """
-    Trả về HTML của bản tóm tắt, trong đó các cụm từ đáng ngờ được
-    bôi nền đỏ nhạt + chữ đậm để dễ nhận ra.
-    """
-    # Escape HTML trước để tránh XSS / lỗi render
+    """Trả về HTML của bản tóm tắt, cụm từ đáng ngờ được bôi nền đỏ nhạt."""
     escaped = html.escape(text)
-
     for phrase in suspicious:
         escaped_phrase = html.escape(phrase)
         highlighted = (
@@ -116,17 +186,8 @@ def highlight_suspicious(text: str, suspicious: list[str]) -> str:
             f'font-weight:700;border-radius:3px;padding:1px 3px;">'
             f'{escaped_phrase}</mark>'
         )
-        # Thay thế toàn bộ lần xuất hiện, phân biệt hoa/thường
         escaped = escaped.replace(escaped_phrase, highlighted)
-
-    # Giữ xuống dòng
-    escaped = escaped.replace("\n", "<br>")
-    return escaped
-
-
-def clear_result():
-    for k in ("last_summary", "last_suspicious"):
-        st.session_state.pop(k, None)
+    return escaped.replace("\n", "<br>")
 
 
 # ============================================================
@@ -137,66 +198,73 @@ st.caption("Ban Tuyên giáo và Dân vận Tỉnh ủy Tuyên Quang")
 
 client = get_client()
 
-title_input = st.text_input(
-    "Tiêu đề bài viết",
-    value=st.session_state.get("article_title", ""),
-    placeholder="Nhập hoặc chỉnh sửa tiêu đề bài viết...",
-    key="title_field",
-)
-st.session_state["article_title"] = title_input
+col_title, col_new = st.columns([6, 1], vertical_alignment="bottom")
+with col_title:
+    st.text_input(
+        "Tiêu đề bài viết",
+        placeholder="Nhập hoặc chỉnh sửa tiêu đề bài viết...",
+        key=k("title"),
+    )
+with col_new:
+    st.button("🆕 Bài mới", on_click=new_article, use_container_width=True,
+              key="new_top", help="Xóa tiêu đề, link, nội dung và kết quả cũ")
 
 st.divider()
 
 tab_text, tab_url = st.tabs(["📋 Dán văn bản", "🔗 Dán link bài báo"])
-source_text = ""
 
 with tab_text:
-    pasted = st.text_area(
+    st.text_area(
         "Dán nội dung bài viết gốc",
         height=300,
-        key="paste_area",
-        on_change=clear_result,
+        key=k("paste"),
+        on_change=on_paste_change,
     )
-    if pasted.strip():
-        source_text = pasted
 
 with tab_url:
-    url = st.text_input("Dán link bài báo", key="url_input")
+    st.text_input(
+        "Dán link bài báo (dán xong nhấn Enter là tự lấy nội dung)",
+        key=k("url"),
+        on_change=on_url_change,
+    )
+    st.button("🔗 Lấy nội dung từ link", on_click=do_fetch, key=k("fetch_btn"))
 
-    if url and st.button("🔗 Lấy nội dung từ link"):
-        with st.spinner("Đang tải bài viết..."):
-            fetched_title, fetched_content = fetch_article(url)
+    if st.session_state.get("fetch_error"):
+        st.error(st.session_state["fetch_error"])
 
-        if fetched_content:
-            st.session_state["fetched_text"] = fetched_content
-            st.session_state.pop("fetched_area", None)
-            if fetched_title:
-                st.session_state["article_title"] = fetched_title
-                st.session_state.pop("title_field", None)
-            clear_result()
-            st.rerun()
-        else:
-            st.error(
-                "Không lấy được nội dung từ link này (trang có thể chặn bot "
-                "hoặc cấu trúc lạ). Vui lòng dán văn bản trực tiếp ở tab bên."
-            )
-
-    if "fetched_text" in st.session_state:
-        edited = st.text_area(
+    if k("fetched") in st.session_state:
+        st.text_area(
             "Nội dung đã lấy được — kiểm tra/chỉnh sửa trước khi tóm tắt",
-            value=st.session_state["fetched_text"],
             height=300,
-            key="fetched_area",
+            key=k("fetched"),
             on_change=clear_result,
         )
-        if edited.strip():
-            source_text = edited
+
+# --- Xác định nguồn sẽ tóm tắt ---
+paste_val   = st.session_state.get(k("paste"), "") or ""
+fetched_val = st.session_state.get(k("fetched"), "") or ""
+
+if st.session_state["source_mode"] == "url" and fetched_val.strip():
+    source_text, source_label = fetched_val, "nội dung lấy từ link"
+elif paste_val.strip():
+    source_text, source_label = paste_val, "văn bản đã dán"
+elif fetched_val.strip():
+    source_text, source_label = fetched_val, "nội dung lấy từ link"
+else:
+    source_text, source_label = "", ""
 
 st.divider()
 
+if source_text:
+    st.caption(f"📄 Sẽ tóm tắt **{source_label}** (khoảng {len(source_text.split())} từ).")
+
 if st.button("✨ Tóm tắt ngay", type="primary", disabled=not source_text.strip()):
     with st.spinner("Đang tóm tắt..."):
-        summary    = summarize(client, source_text)
+        try:
+            summary = summarize(client, source_text)
+        except Exception as e:
+            st.error(f"Lỗi khi gọi AI: {e}")
+            st.stop()
         suspicious = find_suspicious_entities(source_text, summary)
     st.session_state["last_summary"]    = summary
     st.session_state["last_suspicious"] = suspicious
@@ -204,7 +272,7 @@ if st.button("✨ Tóm tắt ngay", type="primary", disabled=not source_text.str
 if "last_summary" in st.session_state:
     st.subheader("Bản tóm tắt")
 
-    title_val   = st.session_state.get("article_title", "").strip()
+    title_val   = (st.session_state.get(k("title"), "") or "").strip()
     summary_val = st.session_state["last_summary"]
     suspicious  = st.session_state.get("last_suspicious", [])
 
@@ -214,7 +282,8 @@ if "last_summary" in st.session_state:
         "Kết quả — bấm vào ô rồi Ctrl+A, Ctrl+C để copy toàn bộ",
         value=output,
         height=280,
-        key="result_area",
+        # key đổi theo nội dung để ô luôn hiện bản mới nhất
+        key=f"result_{abs(hash(output))}",
     )
 
     if not title_val:
@@ -231,7 +300,6 @@ if "last_summary" in st.session_state:
             "bị AI thay đổi so với bài gốc:"
         )
 
-        # Badges cho từng cụm từ nghi ngờ
         badges_html = " ".join(
             f'<span style="display:inline-block;background:#FFD0D0;color:#7B0000;'
             f'font-weight:700;border-radius:4px;padding:3px 10px;margin:3px 4px 3px 0;'
@@ -240,7 +308,6 @@ if "last_summary" in st.session_state:
         )
         st.markdown(badges_html, unsafe_allow_html=True)
 
-        # Bản xem có bôi màu
         st.markdown("**Bản xem với vị trí bôi đỏ:**")
         highlighted_html = highlight_suspicious(summary_val, suspicious)
         title_html = (
@@ -267,3 +334,7 @@ if "last_summary" in st.session_state:
             "✅ Không phát hiện tên/cụm từ lạ so với bài gốc. "
             "Dù vậy vẫn nên đọc lại một lượt trước khi đăng."
         )
+
+    st.divider()
+    st.button("🆕 Tóm tắt bài khác", on_click=new_article, type="primary",
+              key="new_bottom")
